@@ -1,5 +1,5 @@
-# Stream Processing and Analysis with Apache Spark
 
+# Stream Processing and Analysis with Apache Spark
 ## Introduction to Stream Processing
 
 > What Is a Data Stream
@@ -287,3 +287,121 @@ Managing state in distributed streaming applications:
     - Persists state off-heap with high performance
     - Features: efficient storage and retrieval, automatic compaction, support for large state sizes
 
+> Streaming Aggregations
+
+Understanding aggregations in streaming applications:
+
+- Types of streaming aggregations (typically operating on grouped data):
+    - count
+    - sum / avg
+    - min / max
+- Approximate functions are available which typically perform better, e.g. approx_count_distinct()
+
+> Window Operations
+
+Windowing scopes a streaming computation to slices of time:
+
+- Tumbling windows: fixed, non-overlapping intervals (e.g. count events every 5 minutes)
+- Sliding windows: overlapping windows where an event can belong to multiple windows
+- Session windows: dynamically sized windows based on activity, closing after a gap or session timeout
+
+![Window operations](images/window_operations.png)
+
+> Sliding Window Example
+
+Get the number of credit card authorizations for the last 60 seconds, every 30 seconds:
+
+```python
+from pyspark.sql.functions import window, count
+
+
+authorizations = ...  # Schema: { timestamp: Timestamp, card_id: String, amount: Double }
+
+
+windowed_auths = (
+    authorizations
+    .groupBy(
+        window(
+            timeColumn=authorizations.timestamp,   # the event-time column
+            windowDuration="60 seconds",           # each window covers 60 seconds
+            slideDuration="30 seconds"             # a new window starts every 30 seconds
+        ),
+        authorizations.card_id                     # additional grouping key
+    )
+    .agg(count("*").alias("transaction_count"))
+)
+
+
+# Start a streaming query to send the output to a sink
+```
+
+> Handling Late Arriving Data
+
+Events can be delayed in arriving for many reasons - network partitions, device buffering, upstream retries. A delayed event may carry a timestamp for a window that has already been processed.
+
+Watermarks define how long Spark waits for out-of-order events:
+
+```python
+windowed_auths = (
+    authorizations
+    .withWatermark("timestamp", "2 minutes")   # accept events up to 2 minutes late
+    .groupBy(
+        window(authorizations.timestamp, "60 seconds", "30 seconds"),
+        authorizations.card_id
+    )
+    .agg(count("*").alias("transaction_count"))
+)
+```
+
+- Events arriving within the watermark threshold are incorporated into their (late) windows
+- Events arriving beyond the threshold may be dropped
+- Crucially, the watermark lets Spark finalize and drop old window state, preventing unbounded state growth
+- A watermark is required to use append output mode with aggregations, since it defines when a window's result is final
+
+> Streaming Joins
+
+Understanding join types and limitations in streaming applications:
+
+- A streaming DataFrame can be joined with:
+    - Another streaming DataFrame (stream-stream join)
+    - A static DataFrame (stream-static join), including a normal DataFrame or the results of a complete output mode streaming operation
+- All join types are supported except full outer and cross joins (support varies by combination)
+    - Challenges and limitations:
+    - Stream-stream joins require maintaining state, increasing memory usage
+    - Events from both streams must arrive within a defined interval to match
+    - Late arriving data can present challenges - watermarks on both sides bound the join state
+
+```python
+# Stream-static join: enrich a stream with reference data (no special handling)
+enriched = orders_stream.join(customers_static_df, "customer_id")
+
+
+# Stream-stream join: watermark both sides and bound the match interval
+joined = (
+    orders_stream.withWatermark("order_time", "10 minutes")
+    .join(
+        payments_stream.withWatermark("payment_time", "10 minutes"),
+        expr("""
+            orders.order_id = payments.order_id AND
+            payment_time BETWEEN order_time AND order_time + INTERVAL 10 MINUTES
+        """)
+    )
+)
+```
+
+## Real-Time Mode in Structured Streaming
+
+> What Real-Time Mode Is
+
+Spark Structured Streaming's default execution model is micro-batch: the engine slices the input into small batches on a fixed cadence (typically every few seconds) and runs each batch as an ordinary Spark job. End-to-end latency is bounded below by the trigger interval plus the batch's own runtime - usually 5-30 seconds.
+
+Real-Time Mode replaces that with a long-running continuous query. Records flow through the operator graph as soon as they arrive - no batch boundary, no inter-batch latency. Target end-to-end latency is sub-second. The only code change is the trigger:
+
+`The realTime interval is misleading`
+
+In .trigger(realTime="5 minutes"), the "5 minutes" is the checkpoint interval - how often Spark commits offset progress. It is not the processing latency, which targets sub-second. PySpark requires the interval to be specified; Scala can call RealTimeTrigger.apply() with no argument.
+
+![Supported Sources and Sinks](images/supported_sources_sinks.png)
+![Output Mode](images/output_mode.png)
+
+Completion Certificate: [`Stream Processing and Analysis with Apache Spark`](Certificate%20for%20Stream%20Processing%20and%20Analysis%20with%20Apache%20Spark.pdf)
